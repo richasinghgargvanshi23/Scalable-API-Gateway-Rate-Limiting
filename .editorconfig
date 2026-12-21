@@ -1,0 +1,21 @@
+# Shared editor settings (VS Code reads this through the EditorConfig extension).
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json}]
+indent_size = 2
+
+[*.md]
+# Two trailing spaces are a Markdown line break.
+trim_trailing_whitespace = false
+
+# Windows command scripts must keep CRLF line endings.
+[*.{cmd,bat}]
+end_of_line = crlf

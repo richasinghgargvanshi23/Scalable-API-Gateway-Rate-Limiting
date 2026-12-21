@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Scalable API Gateway & Rate Limiting System - parent POM.
+    Project owner: Richa Singh.
+
+    Version policy (see docs/compatibility.md):
+      * Spring Boot 4.2.1 is the parent: it manages plugin versions and most dependency versions.
+      * Spring Cloud 2026.0.1 is imported as a BOM: it manages Spring Cloud Gateway 5.1.1,
+        Spring Cloud CircuitBreaker 5.1.0 and Resilience4j 2.4.0.
+      * springdoc-openapi is the only library not managed by either BOM, so its version is pinned here.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.2.1</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.richasingh.apigateway</groupId>
+    <artifactId>api-gateway-platform</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>Scalable API Gateway &amp; Rate Limiting System</name>
+    <description>Horizontally scalable API gateway with Redis-backed distributed rate limiting.</description>
+
+    <developers>
+        <developer>
+            <name>Richa Singh</name>
+            <roles>
+                <role>Project owner</role>
+            </roles>
+        </developer>
+    </developers>
+
+    <modules>
+        <module>gateway-common</module>
+        <module>gateway-service</module>
+        <module>admin-service</module>
+        <module>demo-backend</module>
+    </modules>
+
+    <properties>
+        <!-- Java 21 LTS: compiler release level (spring-boot-starter-parent maps java.version to maven.compiler.release). -->
+        <java.version>21</java.version>
+
+        <!-- Spring Cloud release train compatible with Spring Boot 4.2.x. -->
+        <spring-cloud.version>2026.0.1</spring-cloud.version>
+
+        <!-- Not managed by Spring Boot or Spring Cloud. springdoc 3.2.1 - 3.3.x supports Spring Boot 4.2.x. -->
+        <springdoc-openapi.version>3.3.0</springdoc-openapi.version>
+
+        <!-- Minimum build tool versions enforced below. Spring Boot 4.2 requires Maven 3.6.3+. -->
+        <required.maven.version>3.6.3</required.maven.version>
+
+        <!--
+            Placeholder so that surefire/failsafe late replacement of @{argLine} always resolves,
+            even when no other plugin (for example a coverage agent) contributes to argLine.
+            Required by the Mockito Java 21+ agent configuration below.
+        -->
+        <argLine/>
+
+        <!--
+            Default time zone of the forked test JVMs (surefire and failsafe).
+            On Windows the JDK maps "India Standard Time" to the legacy alias Asia/Calcutta, and both pgjdbc and
+            r2dbc-postgresql send the JVM default zone ID as the TimeZone connection startup parameter.
+            postgres:18.7 (Debian 13, built with system tzdata) no longer ships the legacy aliases (they moved to
+            Debian's tzdata-legacy package), so it rejects Asia/Calcutta. The canonical IANA name is used instead.
+            Override on the command line if needed, e.g. -Dtest.timezone=UTC.
+        -->
+        <test.timezone>Asia/Kolkata</test.timezone>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.springdoc</groupId>
+                <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+                <version>${springdoc-openapi.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.richasingh.apigateway</groupId>
+                <artifactId>gateway-common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <!--
+                    Mockito 5 on Java 21+: dynamic agent self-attachment is deprecated (JEP 451), so Mockito
+                    is attached explicitly as a Java agent, as documented in the Mockito Javadoc,
+                    section "Explicitly setting up instrumentation for inline mocking (Java 21+)".
+                    The dependency plugin's "properties" goal exposes ${org.mockito:mockito-core:jar}.
+                -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <configuration>
+                        <argLine>@{argLine} -Duser.timezone=${test.timezone} -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-failsafe-plugin</artifactId>
+                    <configuration>
+                        <argLine>@{argLine} -Duser.timezone=${test.timezone} -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+
+        <plugins>
+            <!-- Exposes ${org.mockito:mockito-core:jar} for the surefire/failsafe argLine above.
+                 Every module declares mockito-core as a test dependency, so the property always resolves. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>expose-dependency-paths</id>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-build-environment</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                    <message>This project requires JDK 21 or newer.</message>
+                                </requireJavaVersion>
+                                <requireMavenVersion>
+                                    <version>[${required.maven.version},)</version>
+                                </requireMavenVersion>
+                                <banDuplicatePomDependencyVersions/>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

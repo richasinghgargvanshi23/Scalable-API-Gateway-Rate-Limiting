@@ -1,0 +1,21 @@
+# Build output
+target/
+
+# Local environment files may contain real credentials: never commit them.
+.env
+*.env
+!.env.example
+
+# IDE / editor
+.vscode/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.factorypath
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db

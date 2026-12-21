@@ -1,0 +1,21 @@
+# Normalise line endings in the repository to LF.
+* text=auto eol=lf
+
+# Files executed inside Linux containers or by Unix shells must always be LF.
+*.sh    text eol=lf
+mvnw    text eol=lf
+*.lua   text eol=lf
+*.conf  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.sql   text eol=lf
+Dockerfile text eol=lf
+
+# Windows command scripts must be CRLF.
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+
+# Binary files.
+*.jar   binary
+*.png   binary
+*.jpg   binary

@@ -1,0 +1,16 @@
+# demo-backend configuration.
+spring:
+  application:
+    name: demo-backend
+  threads:
+    virtual:
+      enabled: true
+
+server:
+  port: ${DEMO_BACKEND_PORT:8090}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

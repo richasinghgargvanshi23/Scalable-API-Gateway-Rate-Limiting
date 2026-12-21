@@ -1,0 +1,35 @@
+# gateway-service configuration.
+# Connection details and credentials come ONLY from environment variables; nothing secret is stored here.
+# Required for a real run: GATEWAY_DB_USERNAME, GATEWAY_DB_PASSWORD (and REDIS_PASSWORD if Redis needs one).
+spring:
+  application:
+    name: gateway-service
+  r2dbc:
+    url: ${GATEWAY_R2DBC_URL:r2dbc:postgresql://localhost:5432/apigateway}
+    username: ${GATEWAY_DB_USERNAME:}
+    password: ${GATEWAY_DB_PASSWORD:}
+    # Non-blocking connection pool (r2dbc-pool). The gateway reads configuration rarely (it is cached in
+    # memory) and writes request logs in batches, so a small pool is sufficient.
+    pool:
+      enabled: true
+      initial-size: ${GATEWAY_DB_POOL_INITIAL_SIZE:2}
+      max-size: ${GATEWAY_DB_POOL_MAX_SIZE:10}
+      # Fail fast instead of letting requests queue indefinitely when the database is unreachable.
+      max-acquire-time: 3s
+      max-create-connection-time: 3s
+      max-idle-time: 30m
+      max-life-time: 1h
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+
+server:
+  port: ${GATEWAY_PORT:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
