@@ -11,6 +11,7 @@ import com.richasingh.apigateway.gateway.clientcontext.AccessGrantRepository;
 import com.richasingh.apigateway.gateway.clientcontext.ApiKeyCredentialRepository;
 import com.richasingh.apigateway.gateway.logging.RequestLogEntry;
 import com.richasingh.apigateway.gateway.logging.RequestLogRepository;
+import com.richasingh.apigateway.gateway.logging.Uuid7;
 import com.richasingh.apigateway.gateway.ratelimit.RateLimitPolicyRepository;
 import com.richasingh.apigateway.gateway.routing.BackendServiceDefinitionRepository;
 import io.r2dbc.spi.ConnectionFactories;
@@ -141,11 +142,11 @@ class GatewayPersistenceIT {
     void requestLogBatchIsInsertedWithNullsAndInetAddresses() {
         Instant now = Instant.parse("2026-12-21T10:00:00Z");
         List<RequestLogEntry> batch = List.of(
-                new RequestLogEntry(UUID.randomUUID(), CLIENT_ID, null, SERVICE_ID, "orders", "GET",
+                new RequestLogEntry(Uuid7.next(), UUID.randomUUID(), CLIENT_ID, null, SERVICE_ID, "orders", "GET",
                         "/api/orders/1", 200, RequestOutcome.SUCCESS, 12, false, "203.0.113.7", "gateway-1", now),
-                new RequestLogEntry(UUID.randomUUID(), null, null, null, null, "POST", "/nowhere", 404,
+                new RequestLogEntry(Uuid7.next(), UUID.randomUUID(), null, null, null, null, "POST", "/nowhere", 404,
                         RequestOutcome.ROUTE_NOT_FOUND, 1, false, "2001:db8::1", "gateway-2", now),
-                new RequestLogEntry(UUID.randomUUID(), null, null, null, null, "GET", "/x", 401,
+                new RequestLogEntry(Uuid7.next(), UUID.randomUUID(), null, null, null, null, "GET", "/x", 401,
                         RequestOutcome.AUTH_MISSING, 0, true, null, "gateway-1", now));
 
         StepVerifier.create(new RequestLogRepository(databaseClient).insertAll(batch))
@@ -157,5 +158,51 @@ class GatewayPersistenceIT {
                         .one())
                 .expectNext("2001:db8::1")
                 .verifyComplete();
+    }
+
+    @Test
+    void aRetriedBatchIsNotStoredTwiceButReusedRequestIdsAreKept() {
+        Instant now = Instant.parse("2026-12-22T10:00:00Z");
+        UUID reusedRequestId = UUID.randomUUID();
+        // Two different requests that carried the same client-supplied X-Request-Id: two records, two log ids.
+        List<RequestLogEntry> batch = List.of(
+                new RequestLogEntry(Uuid7.next(), reusedRequestId, CLIENT_ID, null, SERVICE_ID, "orders", "GET",
+                        "/api/orders/1", 200, RequestOutcome.SUCCESS, 5, false, null, "gateway-1", now),
+                new RequestLogEntry(Uuid7.next(), reusedRequestId, CLIENT_ID, null, SERVICE_ID, "orders", "GET",
+                        "/api/orders/1", 200, RequestOutcome.SUCCESS, 6, false, null, "gateway-1", now));
+        RequestLogRepository repository = new RequestLogRepository(databaseClient);
+
+        StepVerifier.create(repository.insertAll(batch)).expectNext(2L).verifyComplete();
+        // The same batch again, as after a lost commit acknowledgement: nothing is inserted.
+        StepVerifier.create(repository.insertAll(batch)).expectNext(0L).verifyComplete();
+        // A retry that overlaps partly: only the new record is inserted.
+        RequestLogEntry third = new RequestLogEntry(Uuid7.next(), reusedRequestId, null, null, null, null, "GET",
+                "/x", 401, RequestOutcome.AUTH_MISSING, 0, false, null, "gateway-1", now);
+        StepVerifier.create(repository.insertAll(List.of(batch.get(0), third))).expectNext(1L).verifyComplete();
+
+        StepVerifier.create(databaseClient.sql("SELECT count(*) AS n, count(DISTINCT log_id) AS ids FROM request_logs "
+                                + "WHERE request_id = :id")
+                        .bind("id", reusedRequestId)
+                        .map(row -> List.of(row.get("n", Long.class), row.get("ids", Long.class)))
+                        .one())
+                .expectNext(List.of(3L, 3L))
+                .verifyComplete();
+    }
+
+    @Test
+    void theLogIdColumnIsUniqueAndTheOutcomeConstraintAllowsRequestRejected() {
+        RequestLogEntry rejected = new RequestLogEntry(Uuid7.next(), UUID.randomUUID(), null, null, null, null,
+                "GET", "/%2e%2e/x", 400, RequestOutcome.REQUEST_REJECTED, 0, false, null, "gateway-1",
+                Instant.now());
+        StepVerifier.create(new RequestLogRepository(databaseClient).insertAll(List.of(rejected)))
+                .expectNext(1L)
+                .verifyComplete();
+        StepVerifier.create(databaseClient.sql("INSERT INTO request_logs (log_id, request_id, method, path, "
+                                + "status_code, outcome, latency_ms, gateway_instance) VALUES (:id, :id, 'GET', '/', "
+                                + "200, 'SUCCESS', 0, 'other')")
+                        .bind("id", rejected.logId())
+                        .fetch().rowsUpdated())
+                .expectErrorSatisfies(error -> assertThat(error).hasMessageContaining("uk_request_logs_log_id"))
+                .verify();
     }
 }

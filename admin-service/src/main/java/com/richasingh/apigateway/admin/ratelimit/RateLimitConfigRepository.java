@@ -2,6 +2,8 @@ package com.richasingh.apigateway.admin.ratelimit;
 
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface RateLimitConfigRepository extends JpaRepository<RateLimitConfig, UUID> {
@@ -32,4 +34,12 @@ public interface RateLimitConfigRepository extends JpaRepository<RateLimitConfig
         }
         throw new IllegalArgumentException("A rate-limit policy scope needs a client id, a service id, or both");
     }
+
+    /** Every policy that names this client (with or without a service). */
+    Page<RateLimitConfig> findAllByClient_Id(UUID clientId, Pageable pageable);
+
+    /** Every policy that names this service (with or without a client). */
+    Page<RateLimitConfig> findAllByService_Id(UUID serviceId, Pageable pageable);
+
+    Page<RateLimitConfig> findAllByClient_IdAndService_Id(UUID clientId, UUID serviceId, Pageable pageable);
 }

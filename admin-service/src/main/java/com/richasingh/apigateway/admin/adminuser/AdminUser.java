@@ -21,8 +21,11 @@ import org.hibernate.annotations.UpdateTimestamp;
  * An administrator of the control plane.
  *
  * <p>The username is normalised to lower case on creation, which makes the database unique constraint
- * case-insensitive. Login, lockout and password changes are implemented with the admin authentication
- * module (Phase 4); this class only models the persistent state.
+ * case-insensitive.
+ *
+ * <p>Login lockout is decided by a Redis counter (see {@code LoginAttemptService}); the
+ * {@code failed_login_attempts} and {@code locked_until} columns are a lasting record of the most recent
+ * lockout, written by {@link #recordLockout(int, Instant)} and cleared by a successful login.
  */
 @Entity
 @Table(name = "admin_users")
@@ -88,6 +91,29 @@ public class AdminUser extends UuidEntity {
     public static String normalizeUsername(String username) {
         Objects.requireNonNull(username, "username must not be null");
         return username.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Records a successful login and clears the lockout record.
+     */
+    public void recordSuccessfulLogin(Instant loginTime) {
+        this.lastLoginAt = Objects.requireNonNull(loginTime, "loginTime must not be null");
+        this.failedLoginAttempts = 0;
+        this.lockedUntil = null;
+    }
+
+    /**
+     * Records that the account was locked after repeated failed logins.
+     *
+     * @param failedAttempts number of failed attempts that caused the lockout
+     * @param lockedUntil    when the lockout ends
+     */
+    public void recordLockout(int failedAttempts, Instant lockedUntil) {
+        if (failedAttempts < 0) {
+            throw new IllegalArgumentException("failedAttempts must not be negative");
+        }
+        this.failedLoginAttempts = failedAttempts;
+        this.lockedUntil = Objects.requireNonNull(lockedUntil, "lockedUntil must not be null");
     }
 
     public String getUsername() {

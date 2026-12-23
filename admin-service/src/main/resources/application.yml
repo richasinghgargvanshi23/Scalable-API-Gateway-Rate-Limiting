@@ -1,6 +1,10 @@
 # admin-service configuration.
 # Connection details and credentials come ONLY from environment variables; nothing secret is stored here.
-# Required for a real run: ADMIN_DB_USERNAME, ADMIN_DB_PASSWORD (and REDIS_PASSWORD if Redis needs one).
+# Required for a real run: ADMIN_DB_USERNAME, ADMIN_DB_PASSWORD, ADMIN_JWT_SECRET (Base64, >= 32 bytes decoded),
+# API_KEY_PEPPER (Base64, >= 32 bytes decoded; must be the same value in the gateway), ADMIN_MANAGEMENT_TOKEN
+# (Base64, >= 32 bytes decoded; the Prometheus scrape token) and REDIS_PASSWORD if Redis needs one.
+# On first start with an empty admin_users table, BOOTSTRAP_ADMIN_USERNAME and BOOTSTRAP_ADMIN_PASSWORD must also be
+# set. They are read directly from the operating-system environment and deliberately do not appear in this file.
 spring:
   application:
     name: admin-service
@@ -41,12 +45,107 @@ spring:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
+      # Fail fast when Redis is unreachable, so admin login fails closed (503) within seconds instead of
+      # waiting for the client's 60 s default command timeout.
+      timeout: ${REDIS_TIMEOUT:2s}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:2s}
 
 server:
   port: ${ADMIN_PORT:8081}
 
+# Actuator (Phase 10) runs only on its own port; the API port serves no actuator endpoint at all. On the management
+# port, the liveness/readiness probes are public and show the status only; metrics, the overall and detailed health
+# and everything else need ADMIN_MANAGEMENT_TOKEN (admin.management.token) as a bearer token.
 management:
+  server:
+    port: ${ADMIN_MANAGEMENT_PORT:9081}
   endpoints:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: when-authorized
+      show-components: when-authorized
+      roles: ACTUATOR
+      probes:
+        enabled: true
+      group:
+        # The process is alive; never depends on PostgreSQL or Redis.
+        liveness:
+          include: livenessState
+        # Ready to serve: PostgreSQL only. Redis is not included: without it logins fail closed (503) and
+        # configuration announcements are converged by the gateways' cache TTL, while every other API still works.
+        readiness:
+          include: readinessState,db
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    enable:
+      # disk.free/disk.total are labelled with the working directory's file-system path; not exposed.
+      disk: false
+
+# Admin authentication (Phase 4). Validated at startup: a missing or short JWT secret stops the service.
+admin:
+  security:
+    jwt:
+      # HMAC-SHA256 signing secret: standard Base64 of at least 32 random bytes
+      # (for example the output of "openssl rand -base64 48"). No default on purpose.
+      secret: ${ADMIN_JWT_SECRET:}
+      issuer: ${ADMIN_JWT_ISSUER:apigateway-admin-service}
+      audience: ${ADMIN_JWT_AUDIENCE:apigateway-admin}
+      ttl: ${ADMIN_JWT_TTL:15m}
+      clock-skew: 30s
+    lockout:
+      # 5 failed attempts lock a username for 15 minutes (counted in Redis, shared by all instances).
+      max-attempts: ${ADMIN_LOGIN_MAX_ATTEMPTS:5}
+      failure-window: ${ADMIN_LOGIN_FAILURE_WINDOW:15m}
+      lockout-duration: ${ADMIN_LOGIN_LOCKOUT_DURATION:15m}
+    password-hash:
+      bcrypt-strength: ${ADMIN_BCRYPT_STRENGTH:12}
+    login:
+      # Per-client-IP throttle (TCP peer address; forwarded headers are not trusted).
+      ip-max-requests: ${ADMIN_LOGIN_IP_MAX_REQUESTS:20}
+      ip-window: ${ADMIN_LOGIN_IP_WINDOW:1m}
+      # Simultaneous BCrypt checks per instance; 0 = number of CPU cores.
+      max-concurrent-password-checks: ${ADMIN_LOGIN_MAX_CONCURRENT_PASSWORD_CHECKS:0}
+      permit-wait: 200ms
+      capacity-retry-after: 1s
+      max-request-size: 2KB
+  # API key hashing (Phase 5): keys are stored as HMAC-SHA256(pepper, key). Validated at startup; no default.
+  # Changing the pepper invalidates every issued key.
+  api-keys:
+    pepper: ${API_KEY_PEPPER:}
+  # Management server access (Phase 10). Validated at startup; no default.
+  management:
+    token: ${ADMIN_MANAGEMENT_TOKEN:}
+  api-docs:
+    # true = /v3/api-docs and Swagger UI without a token. For local development only.
+    public-access: ${ADMIN_API_DOCS_PUBLIC:false}
+  # Analytics API over request_logs (Phase 9). Every query is limited to a time range and has a timeout.
+  analytics:
+    query-timeout: ${ADMIN_ANALYTICS_QUERY_TIMEOUT:10s}
+    default-range: ${ADMIN_ANALYTICS_DEFAULT_RANGE:24h}
+    max-range: ${ADMIN_ANALYTICS_MAX_RANGE:31d}
+    max-buckets: ${ADMIN_ANALYTICS_MAX_BUCKETS:1500}
+    # Deepest request-log page: (page + 1) * size must not exceed this.
+    max-result-window: ${ADMIN_ANALYTICS_MAX_RESULT_WINDOW:10000}
+    top-limit: 10
+    breakdown-limit: 100
+    future-tolerance: 5m
+
+# Write-time SSRF validation of backend service target URLs (architecture section 8.2).
+apigw:
+  ssrf:
+    # Plain http:// targets are refused unless enabled.
+    allow-http: ${APIGW_SSRF_ALLOW_HTTP:false}
+    allowed-ports: ${APIGW_SSRF_ALLOWED_PORTS:80,443,8080,8443}
+    # Comma-separated private CIDRs that backends may use (e.g. 10.20.0.0/16). Empty = no private addresses.
+    # The absolute blocklist (loopback, link-local, metadata, ...) can never be allowed.
+    allowed-cidrs: ${APIGW_SSRF_ALLOWED_CIDRS:}
+    # DEVELOPMENT ONLY: accept loopback targets (http://localhost:8090). Link-local/metadata stay blocked.
+    allow-loopback: ${APIGW_SSRF_ALLOW_LOOPBACK:false}
+
+springdoc:
+  # Document only the versioned API, not actuator or error endpoints.
+  paths-to-match: /api/v1/**

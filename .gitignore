@@ -5,6 +5,11 @@ target/
 .env
 *.env
 !.env.example
+# Docker Compose secret files (Phase 11, deploy/generate-secrets.ps1): never commit them.
+deploy/secrets/
+# Load-test results and the runner's generated env file (Phase 12, load-tests/run-load-test.ps1).
+load-tests/results/
+load-tests/.work/
 
 # IDE / editor
 .vscode/

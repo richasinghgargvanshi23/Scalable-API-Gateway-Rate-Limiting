@@ -55,15 +55,28 @@
 
 ## 4. Container images
 
-| Image | Tag | Reason |
+Images used by the Docker Compose deployment (Phase 11), pinned by digest in `deploy/compose.yml` and in the
+`JAVA_IMAGE` argument of the three Dockerfiles. Each digest is an OCI image **index** (multi-platform); the
+platforms below were read from the registry with `docker buildx imagetools inspect` on 2026-12-22. **Only
+linux/amd64 has been run** (Docker Desktop for Windows, WSL 2).
+
+| Image | Tag and digest | Platforms in the index | Reason |
+|---|---|---|---|
+| Java runtime (all three services) | `eclipse-temurin:21.0.13.1_2-jre-noble@sha256:24993b031606539deb2743c4623a63285995177fcabbf8f99378a241dddab5f7` | linux/amd64, arm64/v8, ppc64le, riscv64, s390x | Java 21 JRE only (no JDK or Maven at run time), same Temurin build as the development JDK; includes bash and curl for the healthcheck and diagnostics |
+| PostgreSQL (`postgres`, `db-grants`) | `postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` | linux/386, amd64, arm/v5, arm/v7, arm64/v8, ppc64le, riscv64, s390x | Supported until 2030-11-14; pgjdbc supports PostgreSQL 8.4+; r2dbc-postgresql supports SCRAM; same version as the Testcontainers tests |
+| Redis | `redis:8.10.5@sha256:94196287a8473df14770b5445be82d24b6ae204cdf0212d09c4339b18b8bf847` | linux/386, amd64, arm/v5, arm/v7, arm64/v8, ppc64le, riscv64, s390x | Lettuce release notes explicitly test Redis 8.10 (8.12 only in the Lettuce 8.0 beta test list); same version as the tests |
+| Nginx | `nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03` | linux/386, amd64, arm/v6, arm/v7, arm64, ppc64le, riscv64, s390x | Nginx stable line (even minor version), runs as UID 101 and listens on an unprivileged port, so no capability is needed; includes `envsubst` and `wget` |
+
+Not part of the Compose deployment:
+
+| Image | Tag | Use |
 |---|---|---|
-| PostgreSQL | `postgres:18.7` | Supported until 2030-11-14; pgjdbc supports PostgreSQL 8.4+; r2dbc-postgresql supports SCRAM |
-| Redis | `redis:8.10.5` | Lettuce release notes explicitly test Redis 8.10 (8.12 only in the Lettuce 8.0 beta test list) |
-| Java runtime | `eclipse-temurin:21-jre-noble` | Confirmed on Docker Hub; JDK build-stage tag confirmed when Dockerfiles are written |
-| Nginx | `nginx:1.30.9` | Even minor version = Nginx stable line |
-| Prometheus | `prom/prometheus:v3.17.0` | Latest stable |
-| Grafana (optional) | `grafana/grafana:13.3.3` | Latest |
-| k6 | chosen in Phase 12 (`2.4.0` or the `1.8.x` line) | Load-test tool only, not part of the build |
+| Prometheus | `prom/prometheus:v3.17.0` | Started only by the Phase 10 integration test `PrometheusScrapeIT`; no Prometheus server is deployed |
+| Grafana (optional) | `grafana/grafana:13.3.3` | Not used yet |
+| k6 | `grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276` | Load-test tool only (Phase 12, `deploy/compose.loadtest.yml`), not part of the build; OCI index for linux/amd64 and linux/arm64; runs as UID 12345 |
+
+The earlier plan listed `nginx:1.30.9` and the unpinned `eclipse-temurin:21-jre-noble`; the images actually used
+are the digest-pinned ones above, approved in Phase 11.
 
 ## 5. Notes and decisions
 - **Mockito on Java 21+:** Mockito is attached as a `-javaagent` through Surefire/Failsafe `argLine`, using the
@@ -99,4 +112,4 @@
 - https://github.com/testcontainers/testcontainers-java/releases/tag/2.0.0
 - https://www.postgresql.org/support/versioning/ and https://github.com/pgjdbc/pgjdbc/blob/master/README.md
 - https://github.com/redis/lettuce/releases and https://redis.io/legal/licenses/
-- Docker Hub tag listings for postgres, redis, eclipse-temurin, nginx, prom/prometheus, grafana/grafana, grafana/k6
+- Docker Hub tag listings for postgres, redis, eclipse-temurin, nginx, nginxinc/nginx-unprivileged, prom/prometheus, grafana/grafana, grafana/k6

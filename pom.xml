@@ -40,9 +40,11 @@
 
     <modules>
         <module>gateway-common</module>
+        <!-- Before gateway-service: its end-to-end integration test runs the demo-backend jar packaged in the same
+             reactor build (modules without dependencies on each other are built in the order listed here). -->
+        <module>demo-backend</module>
         <module>gateway-service</module>
         <module>admin-service</module>
-        <module>demo-backend</module>
     </modules>
 
     <properties>
@@ -165,4 +167,20 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!--
+            End-to-end tests against the real Docker Compose deployment in deploy/ (Phase 11): Nginx, two gateways,
+            admin-service, demo-backend, PostgreSQL and Redis on three Docker networks. Opt-in only:
+            .\mvnw.cmd -B -ntp -Pe2e verify
+            The e2e-tests module is listed after the default modules, so the three service jars its images contain
+            are packaged earlier in the same build. Without -Pe2e the build is unchanged.
+        -->
+        <profile>
+            <id>e2e</id>
+            <modules>
+                <module>e2e-tests</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>

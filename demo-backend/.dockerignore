@@ -1,0 +1,4 @@
+# Docker build context for demo-backend: only the packaged Spring Boot jar is sent. Everything else (sources, tests,
+# IDE files, .env files, secrets, the plain .jar.original) is excluded.
+*
+!target/demo-backend-*.jar

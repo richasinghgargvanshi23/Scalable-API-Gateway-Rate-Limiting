@@ -5,6 +5,10 @@ spring:
   threads:
     virtual:
       enabled: true
+  mvc:
+    # Errors (400/404/413) are rendered as RFC 9457 Problem Details.
+    problemdetails:
+      enabled: true
 
 server:
   port: ${DEMO_BACKEND_PORT:8090}

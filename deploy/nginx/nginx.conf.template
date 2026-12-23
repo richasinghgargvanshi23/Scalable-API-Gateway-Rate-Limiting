@@ -1,0 +1,112 @@
+# Scalable API Gateway: Nginx reverse proxy and load balancer (Phase 11 step 4).
+#
+# Template: at container start, compose.yml renders it with envsubst into /tmp/nginx.conf, replacing only
+# ${APIGW_GATEWAY_1_EDGE_IP} and ${APIGW_GATEWAY_2_EDGE_IP} (from deploy/.env), so the gateway addresses have one
+# source. Nginx's own $variables are left untouched.
+#
+# Nginx is the only entry point for API traffic: it is published on the host at 127.0.0.1:8080 and forwards to the
+# two gateway instances on the edge network. It is attached to the edge network only, so it cannot reach
+# demo-backend, PostgreSQL or Redis, and the gateways' management ports listen on their own loopback.
+#
+# Client address: Nginx REPLACES X-Forwarded-For with the address of the TCP peer it accepted the connection from,
+# so whatever a client sends in that header is discarded. The gateways trust X-Forwarded-For only from Nginx's fixed
+# edge address (GATEWAY_TRUSTED_PROXIES in compose.yml), so the address they log and throttle is the address
+# Nginx saw. The other forwarding headers a client could send are cleared.
+#
+# The image's entrypoint scripts are bypassed (compose.yml runs nginx directly): this file is the whole
+# configuration, and the root file system stays read-only. Temporary files and the PID file go to /tmp (tmpfs).
+
+worker_processes 2;
+pid /tmp/nginx.pid;
+error_log /dev/stderr notice;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    server_tokens off;
+
+    # No request headers are logged (API keys and tokens are headers); the query string is logged as part of the
+    # request line, so credentials must never be sent in it. $upstream_addr shows which gateway answered.
+    log_format gateway '$remote_addr [$time_iso8601] "$request" $status $body_bytes_sent '
+                       'upstream=$upstream_addr upstream_status=$upstream_status rt=$request_time';
+    access_log /dev/stdout gateway;
+
+    client_body_temp_path /tmp/client_temp;
+    proxy_temp_path /tmp/proxy_temp;
+    fastcgi_temp_path /tmp/fastcgi_temp;
+    uwsgi_temp_path /tmp/uwsgi_temp;
+    scgi_temp_path /tmp/scgi_temp;
+
+    # Request limits.
+    client_max_body_size 10m;
+    client_header_timeout 10s;
+    client_body_timeout 30s;
+    large_client_header_buffers 4 16k;
+    send_timeout 30s;
+    keepalive_timeout 30s;
+    keepalive_requests 1000;
+
+    # At most 200 concurrent connections per client address. (From the host, Docker Desktop makes every client
+    # appear as one address, so this is a coarse limit there.) The gateways enforce the real per-key rate limits.
+    limit_conn_zone $binary_remote_addr zone=per_client:10m;
+    limit_conn_status 429;
+
+    # The two gateways, by their fixed edge addresses (compose.yml), so Nginx starts even when a gateway is down
+    # and needs no DNS. A gateway that refuses or times out twice within 10 s is skipped for 10 s (passive health
+    # check); the gateways' own error responses (4xx/5xx, including 503 for an unavailable backend) are answers,
+    # not gateway failures, so they are passed to the client unchanged.
+    upstream gateways {
+        server ${APIGW_GATEWAY_1_EDGE_IP}:8080 max_fails=2 fail_timeout=10s;
+        server ${APIGW_GATEWAY_2_EDGE_IP}:8080 max_fails=2 fail_timeout=10s;
+        keepalive 32;
+    }
+
+    server {
+        listen 8080;
+        server_name _;
+        limit_conn per_client 200;
+
+        # The gateways do not serve Actuator on their API port; refuse it here too.
+        location = /actuator { return 404; }
+        location ^~ /actuator/ { return 404; }
+
+        location / {
+            proxy_pass http://gateways;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Forwarded-Host "";
+            proxy_set_header X-Forwarded-Port "";
+            proxy_set_header X-Forwarded-Prefix "";
+            proxy_set_header X-Real-IP "";
+
+            # Only a connection failure or a timeout before any response moves the request to the other gateway.
+            # Nginx never retries a non-idempotent request (POST, PATCH) once it has been sent.
+            proxy_next_upstream error timeout;
+            proxy_next_upstream_tries 2;
+            # A stopped gateway's address no longer answers, so a connect attempt times out rather than being
+            # refused; inside the Docker network a healthy gateway accepts in well under a millisecond.
+            proxy_connect_timeout 1s;
+            proxy_send_timeout 30s;
+            # Longer than the longest backend response timeout a service can be given (120 s), so the gateway's
+            # own 504 answer arrives first.
+            proxy_read_timeout 125s;
+
+            proxy_buffering on;
+            proxy_intercept_errors off;
+        }
+    }
+
+    # Health check of Nginx itself, on loopback only (not reachable from other containers or the host).
+    server {
+        listen 127.0.0.1:8079;
+        access_log off;
+        location = /healthz { return 200 "ok\n"; }
+    }
+}

@@ -1,6 +1,7 @@
 # gateway-service configuration.
 # Connection details and credentials come ONLY from environment variables; nothing secret is stored here.
-# Required for a real run: GATEWAY_DB_USERNAME, GATEWAY_DB_PASSWORD (and REDIS_PASSWORD if Redis needs one).
+# Required for a real run: GATEWAY_DB_USERNAME, GATEWAY_DB_PASSWORD, API_KEY_PEPPER (the same value as admin-service),
+# GATEWAY_MANAGEMENT_TOKEN and REDIS_PASSWORD if Redis needs one.
 spring:
   application:
     name: gateway-service
@@ -24,12 +25,187 @@ spring:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
+      # Upper bound for any Redis command without a shorter timeout of its own (Phase 10: the Redis health check,
+      # which would otherwise wait for Lettuce's 60 s default while Redis hangs). Rate limiting, the auth throttle
+      # and the config version poll keep their own, shorter timeouts. Same variables and defaults as admin-service.
+      timeout: ${REDIS_TIMEOUT:2s}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:2s}
+
+  autoconfigure:
+    # The gateway has no user accounts: do not create Spring Boot's default user with a generated password.
+    exclude: org.springframework.boot.security.autoconfigure.ReactiveUserDetailsServiceAutoConfiguration
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Spring Cloud Gateway's own request metrics and HTTP-client observation label samples with the backend
+          # target URI (route.uri / routeUri). Backend addresses must never appear in metrics, so both are off; the
+          # gateway records its own gateway.requests metric with safe labels instead.
+          metrics:
+            enabled: false
+          observability:
+            enabled: false
+          httpclient:
+            # Global connect timeout in ms (each backend service overrides it with its connect_timeout_ms).
+            connect-timeout: ${GATEWAY_CONNECT_TIMEOUT_MS:2000}
+            # Fallback only: every route carries its own response_timeout_ms from backend_services.
+            response-timeout: ${GATEWAY_RESPONSE_TIMEOUT:5s}
+            pool:
+              # Connections per backend address; a saturated backend makes callers wait at most acquire-timeout.
+              max-connections: ${GATEWAY_HTTPCLIENT_MAX_CONNECTIONS:500}
+              acquire-timeout: ${GATEWAY_HTTPCLIENT_ACQUIRE_TIMEOUT_MS:2000}
+              # Close idle pooled connections before typical backend keep-alive timeouts close them first.
+              max-idle-time: ${GATEWAY_HTTPCLIENT_MAX_IDLE_TIME:15s}
+    circuitbreaker:
+      resilience4j:
+        # Timeouts are enforced by the HTTP client per route; Resilience4j's own 1 s default would cut responses.
+        disable-time-limiter: true
+
+# Concurrent-call limit per backend route and gateway instance (Resilience4j semaphore bulkhead). Spring Cloud
+# CircuitBreaker creates one bulkhead per route from this default config. A request over the limit is refused at once
+# (no waiting) with 503 UPSTREAM_CONCURRENCY_LIMIT, stored as CONCURRENCY_LIMITED, and is not counted by the route's
+# circuit breaker. 25 is Resilience4j's default, kept as the gateway's default.
+resilience4j:
+  bulkhead:
+    configs:
+      default:
+        max-concurrent-calls: ${GATEWAY_ROUTE_MAX_CONCURRENT_CALLS:25}
+        max-wait-duration: 0ms
 
 server:
   port: ${GATEWAY_PORT:8080}
+  # Never let the framework or Reactor Netty rewrite the client address from forwarding headers (Spring Boot would
+  # switch to "native" on some cloud platforms). Trusted proxies are handled explicitly: gateway.client-address.
+  forward-headers-strategy: none
 
+# Actuator (Phase 10) runs only on its own port; the API port serves no actuator endpoint at all. On the management
+# port, the liveness/readiness probes are public and show the status only; metrics, the overall and detailed health
+# and everything else need GATEWAY_MANAGEMENT_TOKEN (gateway.management.token) as a bearer token.
 management:
+  server:
+    port: ${GATEWAY_MANAGEMENT_PORT:9080}
   endpoints:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      # Components and details only for requests that presented the management token (role ACTUATOR).
+      show-details: when-authorized
+      show-components: when-authorized
+      roles: ACTUATOR
+      probes:
+        enabled: true
+      group:
+        # Liveness never depends on PostgreSQL or Redis: restarting cannot fix them.
+        liveness:
+          include: livenessState
+        # Ready once routes (and, if enabled, rate-limit policies) were loaded once; Redis never decides readiness.
+        readiness:
+          include: readinessState,gatewayConfig
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    enable:
+      # disk.free/disk.total are labelled with the working directory's file-system path; not exposed.
+      disk: false
+
+gateway:
+  # Client address for the failed-attempt throttle and request_logs.client_ip (Phase 11). Comma-separated CIDR
+  # blocks of reverse proxies whose X-Forwarded-For header is trusted, for example the Nginx address in Docker
+  # Compose. Empty (default): the header is always ignored and the TCP peer is the client. 0.0.0.0/0 and ::/0 are
+  # refused.
+  client-address:
+    trusted-proxies: ${GATEWAY_TRUSTED_PROXIES:}
+  # Management server access (Phase 10). Base64 of at least 32 random bytes ("openssl rand -base64 32"). No default:
+  # the gateway refuses to start without it. Never logged.
+  management:
+    token: ${GATEWAY_MANAGEMENT_TOKEN:}
+  # API-key authentication and access control (architecture sections 7.2 and 7.3).
+  auth:
+    # HMAC pepper for API keys: standard Base64, at least 32 bytes, identical to admin-service. No default:
+    # the gateway refuses to start without it. Never logged.
+    api-key-pepper: ${API_KEY_PEPPER:}
+    # Longest time a revoked key, suspended client or removed grant can still be accepted while Redis is unreachable.
+    cache-ttl: ${GATEWAY_AUTH_CACHE_TTL:30s}
+    negative-cache-ttl: ${GATEWAY_AUTH_NEGATIVE_CACHE_TTL:30s}
+    cache-maximum-size: ${GATEWAY_AUTH_CACHE_MAX_SIZE:100000}
+    # A credential or grant lookup slower than this fails the request with 503 instead of queuing it.
+    lookup-timeout: ${GATEWAY_AUTH_LOOKUP_TIMEOUT:2s}
+    throttle:
+      enabled: ${GATEWAY_AUTH_THROTTLE_ENABLED:true}
+      # Failed attempts with unknown, revoked or expired keys allowed per caller address and window.
+      max-failures: ${GATEWAY_AUTH_THROTTLE_MAX_FAILURES:20}
+      window: ${GATEWAY_AUTH_THROTTLE_WINDOW:1m}
+      # The throttle is skipped (fails open) when Redis does not answer within this time.
+      redis-timeout: ${GATEWAY_AUTH_THROTTLE_REDIS_TIMEOUT:250ms}
+  # Configuration changes published by admin-service on Redis (events plus the version counter).
+  config-events:
+    subscribe: ${GATEWAY_CONFIG_EVENTS_SUBSCRIBE:true}
+    version-poll-interval: ${GATEWAY_CONFIG_VERSION_POLL_INTERVAL:5s}
+    missed-event-grace: ${GATEWAY_CONFIG_MISSED_EVENT_GRACE:1s}
+    redis-timeout: ${GATEWAY_CONFIG_REDIS_TIMEOUT:2s}
+  # Distributed token-bucket rate limiting in Redis (architecture sections 5 and 6).
+  rate-limit:
+    enabled: ${GATEWAY_RATE_LIMIT_ENABLED:true}
+    # Longest wait for one Redis bucket update; after that the service's rate_limit_fail_mode applies.
+    redis-timeout: ${GATEWAY_RATE_LIMIT_REDIS_TIMEOUT:200ms}
+    # Policies are reloaded on RATE_LIMITS_CHANGED events and also at this interval.
+    policy-refresh-interval: ${GATEWAY_RATE_LIMIT_POLICY_REFRESH_INTERVAL:60s}
+    policy-load-timeout: ${GATEWAY_RATE_LIMIT_POLICY_LOAD_TIMEOUT:5s}
+    # Retry-After of the 503 that fail-closed services send while Redis is unavailable.
+    fail-closed-retry-after: ${GATEWAY_RATE_LIMIT_FAIL_CLOSED_RETRY_AFTER:5s}
+    # Limit per client and service when no stored policy matches (enabled=false: such requests are not limited).
+    default-policy:
+      enabled: ${GATEWAY_RATE_LIMIT_DEFAULT_ENABLED:true}
+      burst-capacity: ${GATEWAY_RATE_LIMIT_DEFAULT_BURST:100}
+      replenish-tokens: ${GATEWAY_RATE_LIMIT_DEFAULT_REPLENISH_TOKENS:100}
+      replenish-period-seconds: ${GATEWAY_RATE_LIMIT_DEFAULT_REPLENISH_PERIOD_SECONDS:60}
+    # Stops calling Redis for a while after repeated failures, so an outage costs no timeout per request.
+    circuit-breaker:
+      failure-rate-threshold: ${GATEWAY_RATE_LIMIT_CB_FAILURE_RATE:50}
+      sliding-window-size: ${GATEWAY_RATE_LIMIT_CB_WINDOW:20}
+      minimum-number-of-calls: ${GATEWAY_RATE_LIMIT_CB_MIN_CALLS:5}
+      wait-duration-in-open-state: ${GATEWAY_RATE_LIMIT_CB_OPEN_DURATION:5s}
+      permitted-calls-in-half-open-state: ${GATEWAY_RATE_LIMIT_CB_HALF_OPEN_CALLS:3}
+  # Request-log persistence to request_logs (architecture section 4.4). Best effort: records wait in a bounded
+  # in-memory buffer and are lost on a crash, a kill, an overflow or a shutdown timeout.
+  request-log:
+    enabled: ${GATEWAY_REQUEST_LOG_ENABLED:true}
+    # Stored in request_logs.gateway_instance; empty means the host name.
+    instance-id: ${GATEWAY_INSTANCE_ID:}
+    # Records waiting to be written; when full, the oldest record is dropped (gateway.request_logs.dropped).
+    buffer-capacity: ${GATEWAY_REQUEST_LOG_BUFFER_CAPACITY:10000}
+    batch-size: ${GATEWAY_REQUEST_LOG_BATCH_SIZE:500}
+    flush-interval: ${GATEWAY_REQUEST_LOG_FLUSH_INTERVAL:1s}
+    insert-timeout: ${GATEWAY_REQUEST_LOG_INSERT_TIMEOUT:10s}
+    # A failed batch is retried (same log_ids, so no duplicates) with backoff from the first to the second value.
+    retry-initial-backoff: ${GATEWAY_REQUEST_LOG_RETRY_INITIAL_BACKOFF:1s}
+    retry-max-backoff: ${GATEWAY_REQUEST_LOG_RETRY_MAX_BACKOFF:30s}
+    # Longest time shutdown spends writing what is still buffered.
+    shutdown-timeout: ${GATEWAY_REQUEST_LOG_SHUTDOWN_TIMEOUT:10s}
+  routing:
+    # Upper bound for applying a backend-service change when Redis is unreachable.
+    refresh-interval: ${GATEWAY_ROUTES_REFRESH_INTERVAL:30s}
+  resilience:
+    circuit-breaker:
+      enabled: ${GATEWAY_CIRCUIT_BREAKER_ENABLED:true}
+      failure-rate-threshold: ${GATEWAY_CIRCUIT_BREAKER_FAILURE_RATE:50}
+      sliding-window-size: ${GATEWAY_CIRCUIT_BREAKER_WINDOW:20}
+      minimum-number-of-calls: ${GATEWAY_CIRCUIT_BREAKER_MIN_CALLS:10}
+      wait-duration-in-open-state: ${GATEWAY_CIRCUIT_BREAKER_OPEN_DURATION:30s}
+    retry:
+      retries: ${GATEWAY_RETRY_RETRIES:1}
+      first-backoff: ${GATEWAY_RETRY_FIRST_BACKOFF:50ms}
+      max-backoff: ${GATEWAY_RETRY_MAX_BACKOFF:500ms}
+
+# Connection-time SSRF validation of backend destinations (architecture section 8.1). Same keys and environment
+# variables as admin-service, so both services apply the same policy.
+apigw:
+  ssrf:
+    allow-http: ${APIGW_SSRF_ALLOW_HTTP:false}
+    allowed-ports: ${APIGW_SSRF_ALLOWED_PORTS:80,443,8080,8443}
+    allowed-cidrs: ${APIGW_SSRF_ALLOWED_CIDRS:}
+    # DEVELOPMENT ONLY: connect to loopback backends. Link-local/metadata and the rest stay blocked.
+    allow-loopback: ${APIGW_SSRF_ALLOW_LOOPBACK:false}
+

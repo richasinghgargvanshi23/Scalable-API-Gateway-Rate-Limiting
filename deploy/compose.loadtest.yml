@@ -1,0 +1,34 @@
+# Load-test overlay (Phase 12). Used ONLY by load-tests/run-load-test.ps1, together with compose.yml, as the separate
+# Compose project "apigw-load" (own subnets, host ports, image tag and volumes, written into a git-ignored env file by
+# the runner). It adds one service, k6, and changes no service of the normal deployment.
+#
+#   docker compose -p apigw-load -f compose.yml -f compose.loadtest.yml --env-file <runner env file> ...
+#
+# k6 runs on the edge network, like any client of Nginx, and reaches admin-service's API directly on edge to create
+# and delete its own test data. The bootstrap administrator's credentials reach k6 only as the existing Compose secret
+# files (read inside the container from /run/secrets); they are never passed as arguments or environment variables.
+
+services:
+  k6:
+    image: grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+    profiles: [loadtest]
+    user: "12345:12345"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    working_dir: /scripts
+    environment:
+      NGINX_URL: http://${APIGW_NGINX_EDGE_IP:-172.30.10.10}:8080
+      ADMIN_URL: http://${APIGW_ADMIN_EDGE_IP:-172.30.10.20}:8081
+      GATEWAY_URLS: http://${APIGW_GATEWAY_1_EDGE_IP:-172.30.10.11}:8080,http://${APIGW_GATEWAY_2_EDGE_IP:-172.30.10.12}:8080
+      BACKEND_TARGET_URI: http://${APIGW_DEMO_BACKEND_IP:-172.30.20.10}:8090
+      RESULTS_DIR: /results/${LOADTEST_RUN_ID:-manual}
+      K6_NO_USAGE_REPORT: "true"
+    secrets: [BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_PASSWORD]
+    volumes:
+      - ../load-tests/k6:/scripts:ro
+      - ../load-tests/results:/results
+    networks: [edge]

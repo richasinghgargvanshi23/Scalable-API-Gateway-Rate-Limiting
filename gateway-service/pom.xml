@@ -168,6 +168,12 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <systemPropertyVariables>
+                        <!-- Run by GatewayEndToEndIT; demo-backend is packaged earlier in the same reactor build. -->
+                        <demo.backend.jar>${project.basedir}/../demo-backend/target/demo-backend-${project.version}.jar</demo.backend.jar>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
         </plugins>
     </build>

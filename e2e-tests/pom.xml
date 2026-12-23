@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    e2e-tests: end-to-end tests against the Docker Compose deployment in deploy/ (Phase 11).
+    Built only with the "e2e" profile of the parent POM. Contains test code only (no application code).
+    The tests start their own stack (project apigw-e2e, separate networks, ports 18080/18081, image tag e2e)
+    with the docker compose CLI and remove it afterwards. All versions come from the parent's dependency management.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.richasingh.apigateway</groupId>
+        <artifactId>api-gateway-platform</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>e2e-tests</artifactId>
+    <name>End-to-End Tests</name>
+    <description>End-to-end tests of the Docker Compose deployment (Nginx and two gateway instances).</description>
+
+    <dependencies>
+        <!-- JUnit 5, AssertJ, Awaitility and JsonPath; also mockito-core, which the parent's argLine needs. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <includes>
+                        <include>**/*E2E.java</include>
+                    </includes>
+                    <systemPropertyVariables>
+                        <e2e.compose.dir>${project.basedir}/../deploy</e2e.compose.dir>
+                        <e2e.gateway.jar>${project.basedir}/../gateway-service/target/gateway-service-${project.version}.jar</e2e.gateway.jar>
+                        <e2e.admin.jar>${project.basedir}/../admin-service/target/admin-service-${project.version}.jar</e2e.admin.jar>
+                        <e2e.demo.jar>${project.basedir}/../demo-backend/target/demo-backend-${project.version}.jar</e2e.demo.jar>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

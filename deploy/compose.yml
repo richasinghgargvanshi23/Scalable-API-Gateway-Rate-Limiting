@@ -1,0 +1,286 @@
+# Scalable API Gateway: Docker Compose deployment (Phase 11).
+#
+# Before the first start:
+#   .\mvnw.cmd -B -ntp package            (from the repository root: builds the three jars the images contain)
+#   .\deploy\generate-secrets.ps1         (creates %USERPROFILE%\.apigw-secrets, outside the repository and
+#                                         OneDrive, readable only by you, and writes APIGW_SECRETS_DIR, the path
+#                                         of that folder, into deploy/.env; deploy/.env holds no secret)
+# Then, from deploy/:  docker compose up -d --build --wait
+#
+# Host ports (loopback only): 127.0.0.1:8080 Nginx (API traffic, load-balanced over gateway-1 and gateway-2) and
+# 127.0.0.1:8081 admin-service API. Nothing else is published.
+#
+# Networks (no container can reach a network it is not attached to):
+#   edge     bridge, not internal: nginx, gateway-1, gateway-2, admin-service. The only network with host-published
+#            ports. Nginx is on this network only.
+#   backend  internal (no route outside): gateway-1, gateway-2, demo-backend (fixed IP). admin-service is NOT here.
+#   data     internal: gateway-1, gateway-2, admin-service, postgres, redis, db-grants.
+#
+# Listening addresses: the gateway and admin-service API ports listen only on the container's fixed edge address
+# (SERVER_ADDRESS = its ipv4_address on edge), so they do not answer on the backend or data networks: demo-backend,
+# postgres and redis cannot open the APIs. Management ports listen on 127.0.0.1 only. postgres and redis listen on
+# all interfaces, but they are attached to the data network alone.
+#
+# Secrets are files in the folder APIGW_SECRETS_DIR (required: compose refuses to start without it), mounted
+# read-only at /run/secrets/<NAME> into only the services that need them; the Java services read them through
+# Spring Boot's configtree (SPRING_CONFIG_IMPORT), so the file names equal the existing environment-variable names.
+# No secret value appears in this file, in deploy/.env, in an environment variable or in
+# an image. Management ports (9080/9081) listen on the container's loopback only and are not published.
+
+name: apigw
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
+x-java-service: &java-service
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 30s
+  logging: *logging
+
+x-gateway-environment: &gateway-environment
+  SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+  MANAGEMENT_SERVER_ADDRESS: 127.0.0.1
+  GATEWAY_R2DBC_URL: r2dbc:postgresql://postgres:5432/apigateway
+  GATEWAY_DB_USERNAME: apigw_gateway
+  REDIS_HOST: redis
+  # X-Forwarded-For is trusted only from Nginx's fixed address; Nginx replaces it with the peer it accepted.
+  GATEWAY_TRUSTED_PROXIES: ${APIGW_NGINX_EDGE_IP:-172.30.10.10}/32
+  # Backends: only demo-backend's fixed address and port, plain HTTP inside the internal backend network.
+  APIGW_SSRF_ALLOW_HTTP: "true"
+  APIGW_SSRF_ALLOWED_CIDRS: ${APIGW_DEMO_BACKEND_IP:-172.30.20.10}/32
+  APIGW_SSRF_ALLOWED_PORTS: "8090"
+
+x-gateway: &gateway
+  <<: *java-service
+  build: ../gateway-service
+  image: apigw/gateway-service:${APIGW_IMAGE_TAG:-0.1.0-SNAPSHOT}
+  mem_limit: 768m
+  secrets: [GATEWAY_DB_PASSWORD, REDIS_PASSWORD, API_KEY_PEPPER, GATEWAY_MANAGEMENT_TOKEN]
+  depends_on:
+    db-grants: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+    demo-backend: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,size=1m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    shm_size: 128m
+    mem_limit: 512m
+    environment:
+      POSTGRES_DB: apigateway
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/POSTGRES_PASSWORD
+    secrets: [POSTGRES_PASSWORD, ADMIN_DB_PASSWORD, GATEWAY_DB_PASSWORD]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    networks: [data]
+    healthcheck:
+      # TCP, not the socket: the image's temporary initialisation server listens on the socket only.
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "apigateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    logging: *logging
+
+  redis:
+    image: redis:8.10.5@sha256:94196287a8473df14770b5445be82d24b6ae204cdf0212d09c4339b18b8bf847
+    user: "999:999"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 384m
+    secrets:
+      - { source: REDIS_ACL, target: redis_users.acl }
+    volumes:
+      - redis-data:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    networks: [data]
+    healthcheck:
+      # Needs no password: an unauthenticated PING answered with NOAUTH proves the server is up and has finished
+      # loading its data (while loading it answers LOADING). The container holds only the password hash.
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping 2>&1 | grep -qE '^(PONG|NOAUTH)'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    logging: *logging
+
+  admin-service:
+    <<: *java-service
+    build: ../admin-service
+    image: apigw/admin-service:${APIGW_IMAGE_TAG:-0.1.0-SNAPSHOT}
+    mem_limit: 768m
+    environment:
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+      SERVER_ADDRESS: ${APIGW_ADMIN_EDGE_IP:-172.30.10.20}
+      MANAGEMENT_SERVER_ADDRESS: 127.0.0.1
+      ADMIN_DB_URL: jdbc:postgresql://postgres:5432/apigateway
+      ADMIN_DB_USERNAME: apigw_admin
+      REDIS_HOST: redis
+      # Backend registration is checked against the same policy as the gateway's.
+      APIGW_SSRF_ALLOW_HTTP: "true"
+      APIGW_SSRF_ALLOWED_CIDRS: ${APIGW_DEMO_BACKEND_IP:-172.30.20.10}/32
+      APIGW_SSRF_ALLOWED_PORTS: "8090"
+    # BOOTSTRAP_ADMIN_* are exported by the image's entrypoint (admin-service reads them only from the environment).
+    # Once an administrator exists, both files may be deleted; Docker then mounts empty placeholder directories,
+    # which the entrypoint treats as "not provided".
+    secrets: [ADMIN_DB_PASSWORD, REDIS_PASSWORD, API_KEY_PEPPER, ADMIN_JWT_SECRET, ADMIN_MANAGEMENT_TOKEN,
+              BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_PASSWORD]
+    ports:
+      - "127.0.0.1:${ADMIN_HOST_PORT:-8081}:8081"
+    networks:
+      edge:
+        ipv4_address: ${APIGW_ADMIN_EDGE_IP:-172.30.10.20}
+      data: {}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  # One-shot job: grants the gateway role its table privileges once Flyway (in admin-service) has created the tables.
+  db-grants:
+    image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    user: "999:999"
+    entrypoint: ["/bin/bash", "-c", "PGPASSWORD=\"$$(cat /run/secrets/ADMIN_DB_PASSWORD)\" exec psql -X -q -h postgres -U apigw_admin -d apigateway -f /etc/apigw/grants.sql"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    mem_limit: 128m
+    secrets: [ADMIN_DB_PASSWORD]
+    volumes:
+      - ./postgres/grants.sql:/etc/apigw/grants.sql:ro
+    networks: [data]
+    depends_on:
+      admin-service: { condition: service_healthy }
+    logging: *logging
+
+  demo-backend:
+    <<: *java-service
+    build: ../demo-backend
+    image: apigw/demo-backend:${APIGW_IMAGE_TAG:-0.1.0-SNAPSHOT}
+    mem_limit: 384m
+    networks:
+      backend:
+        ipv4_address: ${APIGW_DEMO_BACKEND_IP:-172.30.20.10}
+
+  gateway-1:
+    <<: *gateway
+    environment:
+      <<: *gateway-environment
+      GATEWAY_INSTANCE_ID: gateway-1
+      SERVER_ADDRESS: ${APIGW_GATEWAY_1_EDGE_IP:-172.30.10.11}
+    networks:
+      edge:
+        ipv4_address: ${APIGW_GATEWAY_1_EDGE_IP:-172.30.10.11}
+      backend: {}
+      data: {}
+
+  gateway-2:
+    <<: *gateway
+    environment:
+      <<: *gateway-environment
+      GATEWAY_INSTANCE_ID: gateway-2
+      SERVER_ADDRESS: ${APIGW_GATEWAY_2_EDGE_IP:-172.30.10.12}
+    networks:
+      edge:
+        ipv4_address: ${APIGW_GATEWAY_2_EDGE_IP:-172.30.10.12}
+      backend: {}
+      data: {}
+
+  # Reverse proxy and load balancer in front of the two gateways (nginx/nginx.conf.template). The image's entrypoint
+  # scripts are bypassed: the template is rendered into /tmp (only the two gateway addresses are substituted) and
+  # nginx runs as PID 1, so the root file system can stay read-only.
+  nginx:
+    image: nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+    user: "101:101"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        envsubst '$${APIGW_GATEWAY_1_EDGE_IP} $${APIGW_GATEWAY_2_EDGE_IP}'
+        < /etc/nginx/apigw/nginx.conf.template > /tmp/nginx.conf
+        && exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+    environment:
+      APIGW_GATEWAY_1_EDGE_IP: ${APIGW_GATEWAY_1_EDGE_IP:-172.30.10.11}
+      APIGW_GATEWAY_2_EDGE_IP: ${APIGW_GATEWAY_2_EDGE_IP:-172.30.10.12}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 128m
+    volumes:
+      - ./nginx/nginx.conf.template:/etc/nginx/apigw/nginx.conf.template:ro
+    ports:
+      - "127.0.0.1:${APIGW_HOST_PORT:-8080}:8080"
+    networks:
+      edge:
+        ipv4_address: ${APIGW_NGINX_EDGE_IP:-172.30.10.10}
+    depends_on:
+      gateway-1: { condition: service_healthy }
+      gateway-2: { condition: service_healthy }
+    healthcheck:
+      # Nginx itself (a loopback-only location), not the gateways: one gateway down must not make it unhealthy.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8079/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *logging
+
+networks:
+  edge:
+    driver: bridge
+    ipam:
+      config: [{ subnet: "${APIGW_EDGE_SUBNET:-172.30.10.0/24}" }]
+  backend:
+    driver: bridge
+    internal: true
+    ipam:
+      config: [{ subnet: "${APIGW_BACKEND_SUBNET:-172.30.20.0/24}" }]
+  data:
+    driver: bridge
+    internal: true
+    ipam:
+      config: [{ subnet: "${APIGW_DATA_SUBNET:-172.30.30.0/24}" }]
+
+volumes:
+  postgres-data:
+  redis-data:
+
+secrets:
+  POSTGRES_PASSWORD: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/POSTGRES_PASSWORD" }
+  ADMIN_DB_PASSWORD: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/ADMIN_DB_PASSWORD" }
+  GATEWAY_DB_PASSWORD: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/GATEWAY_DB_PASSWORD" }
+  REDIS_PASSWORD: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/REDIS_PASSWORD" }
+  REDIS_ACL: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/redis_users.acl" }
+  API_KEY_PEPPER: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/API_KEY_PEPPER" }
+  ADMIN_JWT_SECRET: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/ADMIN_JWT_SECRET" }
+  ADMIN_MANAGEMENT_TOKEN: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/ADMIN_MANAGEMENT_TOKEN" }
+  GATEWAY_MANAGEMENT_TOKEN: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/GATEWAY_MANAGEMENT_TOKEN" }
+  BOOTSTRAP_ADMIN_USERNAME: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/BOOTSTRAP_ADMIN_USERNAME" }
+  BOOTSTRAP_ADMIN_PASSWORD: { file: "${APIGW_SECRETS_DIR:?set APIGW_SECRETS_DIR in deploy/.env (run deploy/generate-secrets.ps1)}/BOOTSTRAP_ADMIN_PASSWORD" }

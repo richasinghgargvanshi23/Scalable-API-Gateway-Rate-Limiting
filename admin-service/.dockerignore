@@ -1,0 +1,5 @@
+# Docker build context for admin-service: only the packaged Spring Boot jar and the container entrypoint script are
+# sent. Everything else (sources, tests, IDE files, .env files, secrets, the plain .jar.original) is excluded.
+*
+!target/admin-service-*.jar
+!src/main/docker/entrypoint.sh

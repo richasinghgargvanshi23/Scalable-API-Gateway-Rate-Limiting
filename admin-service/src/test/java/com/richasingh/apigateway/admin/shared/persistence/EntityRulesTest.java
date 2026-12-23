@@ -40,6 +40,31 @@ class EntityRulesTest {
             assertThat(user.isEnabled()).isTrue();
             assertThat(user.getFailedLoginAttempts()).isZero();
         }
+
+        @Test
+        void lockoutIsRecordedAndClearedBySuccessfulLogin() {
+            AdminUser user = new AdminUser("richa", "$2a$12$hash", AdminRole.ADMIN);
+            Instant lockedUntil = Instant.parse("2026-12-22T10:15:00Z");
+            Instant loginTime = Instant.parse("2026-12-22T10:20:00Z");
+
+            user.recordLockout(5, lockedUntil);
+            assertThat(user.getFailedLoginAttempts()).isEqualTo(5);
+            assertThat(user.getLockedUntil()).isEqualTo(lockedUntil);
+
+            user.recordSuccessfulLogin(loginTime);
+            assertThat(user.getLastLoginAt()).isEqualTo(loginTime);
+            assertThat(user.getFailedLoginAttempts()).isZero();
+            assertThat(user.getLockedUntil()).isNull();
+        }
+
+        @Test
+        void lockoutRejectsInvalidValues() {
+            AdminUser user = new AdminUser("richa", "$2a$12$hash", AdminRole.ADMIN);
+
+            assertThatIllegalArgumentException().isThrownBy(() -> user.recordLockout(-1, Instant.EPOCH));
+            assertThatNullPointerException().isThrownBy(() -> user.recordLockout(5, null));
+            assertThatNullPointerException().isThrownBy(() -> user.recordSuccessfulLogin(null));
+        }
     }
 
     @Nested

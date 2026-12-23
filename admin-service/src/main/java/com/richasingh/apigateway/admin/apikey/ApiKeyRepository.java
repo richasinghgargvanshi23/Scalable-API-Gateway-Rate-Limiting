@@ -12,4 +12,7 @@ public interface ApiKeyRepository extends JpaRepository<ApiKey, UUID> {
 
     /** Served by the index {@code ix_api_keys_client_id}. */
     List<ApiKey> findAllByClient_IdOrderByCreatedAtDesc(UUID clientId);
+
+    /** A key only if it belongs to the given client, so one client's URL can never address another client's key. */
+    Optional<ApiKey> findByIdAndClient_Id(UUID id, UUID clientId);
 }
