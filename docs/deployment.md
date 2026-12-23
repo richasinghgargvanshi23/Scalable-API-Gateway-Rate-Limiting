@@ -351,7 +351,7 @@ $headers = @{ Authorization = "Bearer $($login.accessToken)" }
 # Then: POST /api/v1/backend-services (targetUri http://172.30.20.10:8090), /api/v1/clients, /clients/{id}/api-keys,
 # /clients/{id}/access, and call http://127.0.0.1:8080/<pathPrefix>/echo with header X-API-Key.
 ```
-The management API is described in the [README](../README.md#admin-management-api-phase-5).
+The management API is described in the [architecture.md, Appendix A](architecture.md#admin-management-api-phase-5).
 
 ## 9. End-to-end tests
 
@@ -495,3 +495,111 @@ All `apigw-e2e` containers, volumes, networks, probe containers and `:e2e` image
 | E2E: `APIGW_SECRETS_DIR is not set` | no `deploy/.env` and no `-De2e.secrets.dir` | run `generate-secrets.ps1` or pass `-De2e.secrets.dir=<folder>` |
 | E2E stack left after an interrupted run | the JVM was killed before clean-up | `docker compose -p apigw-e2e down -v --remove-orphans`, `docker rm -f` remaining `apigw-e2e-probe-*` containers, `docker image rm apigw/gateway-service:e2e apigw/admin-service:e2e apigw/demo-backend:e2e` (the next run also pre-cleans) |
 | `template parsing error` or lost quotes when running `docker` from Java or scripts on Windows | Windows command-line quoting drops quotes inside arguments | avoid quotes inside `--format` templates (the E2E harness escapes them in `Docker.windowsSafe`) |
+
+## 12. Running the services without Compose (local demonstrations and configuration)
+
+The four demonstration scripts start PostgreSQL and Redis in plain Docker containers and the services as local
+Java processes, then check the behaviour over real HTTP. This section, previously in the README, also lists every
+configuration variable of the services.
+
+
+`scripts/demo-gateway-auth.ps1` starts the whole system locally from the jars built by `.\mvnw.cmd -B -ntp verify`
+(PostgreSQL and Redis in plain Docker containers, the services as local Java processes) and demonstrates
+authentication and access control over real HTTP:
+
+```powershell
+.\mvnw.cmd -B -ntp verify
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-gateway-auth.ps1
+```
+
+It starts `postgres:18.7` and `redis:8.10.5` in Docker (bound to `127.0.0.1` on ports 15432 and 16379),
+then admin-service (18081, management port 19081, runs the Flyway migrations), demo-backend (18082) and
+gateway-service (18080, management port 19080); each service counts as started once its readiness probe on the
+management port answers `200` (all scripts). It
+configures two backend services, a client, an API key and one grant **through the admin REST API**, then
+checks: `200` with the trusted `X-Client-Id`, the key not forwarded, a spoofed `X-Client-Id` replaced, `401`
+without a key, with an unknown key and on an unknown path, `403` for a service without a grant, `404` for an
+authenticated unknown path, and that suspension, re-activation, granting, removing a grant and revoking the
+key through the admin API take effect at the gateway (it prints the measured delay). It also checks that no
+key, pepper or password appears in the service logs. All secrets are generated for the run and never
+printed. Everything it started is stopped at the end (`-KeepRunning` leaves it running). Requires Docker,
+Java 21 and Windows PowerShell 5.1 or later.
+
+`scripts/demo-rate-limiting.ps1` works the same way but starts **two** gateway instances (18080 and 18083)
+on the same PostgreSQL and Redis. It configures a fail-open and a fail-closed service with rate-limit
+policies through the admin API and checks: the burst passes and the next request gets `429` with
+`Retry-After`, `X-RateLimit-*` and Problem Details on both instances; 60 concurrent requests spread over the
+two freshly started instances let exactly the burst of 20 through; a policy update and a deletion (fallback to the default
+of 100/min) apply on both instances; with Redis paused the fail-open service answers `200` and the
+fail-closed one `503 RATE_LIMIT_UNAVAILABLE`, the circuit breaker stops waiting for Redis, and after Redis
+resumes both are limited again; no secret appears in the logs.
+
+`scripts/demo-request-logs.ps1` (Phase 9) starts one gateway with admin-service and demo-backend, sends a
+known mix of traffic (successes, a backend `404` and `500`, `429`s, requests without a key and with an unknown
+key, and health checks) and checks through the **analytics API**: exact totals, status-code and outcome
+distributions, the time series, the client, service and error reports, newest-first paging, `401` without a
+token and `400` for a range over 31 days. It then checks the stored rows directly: no health-check rows, no API
+key (valid or invalid) or pepper in any row, one distinct `log_id` per row. Finally it pauses PostgreSQL, shows
+that the gateway keeps answering, and that the records from the pause are stored once it resumes, with the
+outage and recovery each logged once.
+
+`scripts/demo-observability.ps1` (Phase 10) starts the same services and checks the management servers: public
+probes return the status only, metrics and detailed health need the token, wrong tokens, admin JWTs and API keys
+are refused, API routes are not served on the management ports and actuator is not served on the API ports, and
+the readiness groups contain exactly the documented components. It sends known traffic and compares the
+gateway's Prometheus metrics with its own counts (successes, `429`s, rate-limit decisions, the 12 latency
+buckets, route and policy state); checks every label name of both complete scrapes and that no API key, client
+id, service id, address or token appears in them; checks that 40 management requests add no request metric, log
+line or `request_logs` row; and pauses Redis, then PostgreSQL, checking liveness and readiness of both
+services during each outage.
+
+To run the services yourself, use the variables below; the scripts are working examples of a full
+configuration.
+- **Local backends and SSRF.** Loopback addresses (`127.0.0.1`, `localhost`, `::1`) are refused as backend
+  targets unless `APIGW_SSRF_ALLOW_LOOPBACK=true` is set on **both** services, which is meant for local
+  development only. A backend on a private network must be in a range listed in `APIGW_SSRF_ALLOWED_CIDRS`,
+  and plain `http://` targets need `APIGW_SSRF_ALLOW_HTTP=true`. Both services must use the same SSRF
+  settings: a target the admin API accepts but the gateway refuses is not routed.
+- **External infrastructure is required.** `gateway-service` and `admin-service` need a running PostgreSQL
+  database and Redis server. The Docker Compose deployment above provides them (with the settings below already
+  filled in); for services started any other way, provide them yourself.
+- **Credentials must be supplied by environment variables.** Their defaults are empty:
+
+  | Service | Variables (defaults from `application.yml`) |
+  |---|---|
+  | admin-service | `ADMIN_DB_URL` (`jdbc:postgresql://localhost:5432/apigateway`), `ADMIN_DB_USERNAME`, `ADMIN_DB_PASSWORD`, `ADMIN_DB_POOL_MAX_SIZE` (10), `ADMIN_DB_POOL_MIN_IDLE` (2), `ADMIN_PORT` (8081) |
+  | management (Phase 10) | `GATEWAY_MANAGEMENT_PORT` (9080), `GATEWAY_MANAGEMENT_TOKEN` (**required**, no default), `ADMIN_MANAGEMENT_PORT` (9081), `ADMIN_MANAGEMENT_TOKEN` (**required**, no default); tokens: standard or URL-safe Base64 of at least 32 random bytes; optional `MANAGEMENT_SERVER_ADDRESS` (bind address of the management port) |
+  | gateway-service | `GATEWAY_R2DBC_URL` (`r2dbc:postgresql://localhost:5432/apigateway`), `GATEWAY_DB_USERNAME`, `GATEWAY_DB_PASSWORD`, `GATEWAY_DB_POOL_INITIAL_SIZE` (2), `GATEWAY_DB_POOL_MAX_SIZE` (10), `GATEWAY_PORT` (8080) |
+  | admin-service security | `ADMIN_JWT_SECRET` (**required**, no default), `ADMIN_JWT_ISSUER` (`apigateway-admin-service`), `ADMIN_JWT_AUDIENCE` (`apigateway-admin`), `ADMIN_JWT_TTL` (15m), `ADMIN_BCRYPT_STRENGTH` (12) |
+  | admin-service login limits | `ADMIN_LOGIN_MAX_ATTEMPTS` (5), `ADMIN_LOGIN_FAILURE_WINDOW` (15m), `ADMIN_LOGIN_LOCKOUT_DURATION` (15m), `ADMIN_LOGIN_IP_MAX_REQUESTS` (20), `ADMIN_LOGIN_IP_WINDOW` (1m), `ADMIN_LOGIN_MAX_CONCURRENT_PASSWORD_CHECKS` (0 = number of CPU cores) |
+  | admin-service first start | `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_PASSWORD`: required only while `admin_users` is empty; read from the operating-system environment |
+  | admin-service management API | `API_KEY_PEPPER` (**required**, no default: standard Base64, at least 32 bytes; the gateway needs the same value), `ADMIN_API_DOCS_PUBLIC` (false) |
+  | both: SSRF policy | `APIGW_SSRF_ALLOW_HTTP` (false), `APIGW_SSRF_ALLOWED_PORTS` (80,443,8080,8443), `APIGW_SSRF_ALLOWED_CIDRS` (empty), `APIGW_SSRF_ALLOW_LOOPBACK` (false, development only) |
+  | gateway-service routing | `GATEWAY_ROUTES_REFRESH_INTERVAL` (30s, at least 1s) |
+  | gateway-service authentication | `API_KEY_PEPPER` (**required**, the same value as admin-service; startup fails without it, and the value is never logged), `GATEWAY_AUTH_CACHE_TTL` (30s), `GATEWAY_AUTH_NEGATIVE_CACHE_TTL` (30s), `GATEWAY_AUTH_CACHE_MAX_SIZE` (100000), `GATEWAY_AUTH_LOOKUP_TIMEOUT` (2s), `GATEWAY_AUTH_THROTTLE_ENABLED` (true), `GATEWAY_AUTH_THROTTLE_MAX_FAILURES` (20), `GATEWAY_AUTH_THROTTLE_WINDOW` (1m), `GATEWAY_AUTH_THROTTLE_REDIS_TIMEOUT` (250ms) |
+  | gateway-service rate limiting | `GATEWAY_RATE_LIMIT_ENABLED` (true), `GATEWAY_RATE_LIMIT_REDIS_TIMEOUT` (200ms), `GATEWAY_RATE_LIMIT_POLICY_REFRESH_INTERVAL` (60s, at least 1s), `GATEWAY_RATE_LIMIT_POLICY_LOAD_TIMEOUT` (5s), `GATEWAY_RATE_LIMIT_FAIL_CLOSED_RETRY_AFTER` (5s); default policy when no row applies: `GATEWAY_RATE_LIMIT_DEFAULT_ENABLED` (true), `GATEWAY_RATE_LIMIT_DEFAULT_BURST` (100), `GATEWAY_RATE_LIMIT_DEFAULT_REPLENISH_TOKENS` (100), `GATEWAY_RATE_LIMIT_DEFAULT_REPLENISH_PERIOD_SECONDS` (60); circuit breaker: `GATEWAY_RATE_LIMIT_CB_FAILURE_RATE` (50), `GATEWAY_RATE_LIMIT_CB_WINDOW` (20), `GATEWAY_RATE_LIMIT_CB_MIN_CALLS` (5), `GATEWAY_RATE_LIMIT_CB_OPEN_DURATION` (5s), `GATEWAY_RATE_LIMIT_CB_HALF_OPEN_CALLS` (3) |
+  | gateway-service request logs (Phase 9) | `GATEWAY_REQUEST_LOG_ENABLED` (true), `GATEWAY_INSTANCE_ID` (host name; stored per row, at most 64 characters), `GATEWAY_REQUEST_LOG_BUFFER_CAPACITY` (10000), `GATEWAY_REQUEST_LOG_BATCH_SIZE` (500), `GATEWAY_REQUEST_LOG_FLUSH_INTERVAL` (1s), `GATEWAY_REQUEST_LOG_INSERT_TIMEOUT` (10s), `GATEWAY_REQUEST_LOG_RETRY_INITIAL_BACKOFF` (1s), `GATEWAY_REQUEST_LOG_RETRY_MAX_BACKOFF` (30s), `GATEWAY_REQUEST_LOG_SHUTDOWN_TIMEOUT` (10s) |
+  | admin-service analytics (Phase 9) | `ADMIN_ANALYTICS_QUERY_TIMEOUT` (10s, at least 1s), `ADMIN_ANALYTICS_DEFAULT_RANGE` (24h), `ADMIN_ANALYTICS_MAX_RANGE` (31d), `ADMIN_ANALYTICS_MAX_BUCKETS` (1500), `ADMIN_ANALYTICS_MAX_RESULT_WINDOW` (10000) |
+  | gateway-service config events | `GATEWAY_CONFIG_EVENTS_SUBSCRIBE` (true), `GATEWAY_CONFIG_VERSION_POLL_INTERVAL` (5s, at least 100ms), `GATEWAY_CONFIG_MISSED_EVENT_GRACE` (1s), `GATEWAY_CONFIG_REDIS_TIMEOUT` (2s) |
+  | gateway-service client address (Phase 11) | `GATEWAY_TRUSTED_PROXIES` (empty: `X-Forwarded-For` is always ignored; comma-separated CIDR blocks of trusted reverse proxies, `0.0.0.0/0` and `::/0` refused) |
+  | gateway-service HTTP client | `GATEWAY_CONNECT_TIMEOUT_MS` (2000; each service's `connect_timeout_ms` overrides it), `GATEWAY_RESPONSE_TIMEOUT` (5s; fallback only, each service has `response_timeout_ms`), `GATEWAY_HTTPCLIENT_MAX_CONNECTIONS` (500 per backend address), `GATEWAY_HTTPCLIENT_ACQUIRE_TIMEOUT_MS` (2000), `GATEWAY_HTTPCLIENT_MAX_IDLE_TIME` (15s) |
+  | gateway-service resilience | `GATEWAY_ROUTE_MAX_CONCURRENT_CALLS` (25 concurrent requests per route and instance; no waiting), `GATEWAY_CIRCUIT_BREAKER_ENABLED` (true), `GATEWAY_CIRCUIT_BREAKER_FAILURE_RATE` (50), `GATEWAY_CIRCUIT_BREAKER_WINDOW` (20), `GATEWAY_CIRCUIT_BREAKER_MIN_CALLS` (10), `GATEWAY_CIRCUIT_BREAKER_OPEN_DURATION` (30s), `GATEWAY_RETRY_RETRIES` (1, 0–3), `GATEWAY_RETRY_FIRST_BACKOFF` (50ms), `GATEWAY_RETRY_MAX_BACKOFF` (500ms) |
+  | both | `REDIS_HOST` (`localhost`), `REDIS_PORT` (6379), `REDIS_PASSWORD`, `REDIS_TIMEOUT` (2s), `REDIS_CONNECT_TIMEOUT` (2s) |
+  | demo-backend | `DEMO_BACKEND_PORT` (8090) |
+
+- **JWT secret.** `ADMIN_JWT_SECRET` must be standard Base64 of at least 32 random bytes, for example the
+  output of `openssl rand -base64 48`. The service checks only the format and the decoded length; it cannot
+  check that the value is truly random. Rotating the secret invalidates every issued token and changes the
+  username identifiers in the logs.
+- **Management tokens.** Generate `GATEWAY_MANAGEMENT_TOKEN` and `ADMIN_MANAGEMENT_TOKEN` the same way
+  (`openssl rand -base64 32`), one per service, and give each to Prometheus as a credentials file. Keep the
+  management ports on the monitoring network only.
+- **API key pepper.** Generate `API_KEY_PEPPER` the same way (`openssl rand -base64 48`). Changing it makes
+  every issued API key unusable, because stored hashes no longer match.
+- **Bootstrap credentials.** After the first start has created the administrator, remove
+  `BOOTSTRAP_ADMIN_USERNAME` and `BOOTSTRAP_ADMIN_PASSWORD` from the environment. admin-service logs a
+  warning while they are still set.
+- **Windows time zone issue.** On Windows with the India Standard Time zone, the JVM reports the legacy zone
+  name `Asia/Calcutta`, which the `postgres:18.7` image rejects when a connection is opened. The build
+  already passes `-Duser.timezone=Asia/Kolkata` to test JVMs. Any service started outside Maven tests against
+  this database needs the same JVM option (or `UTC`). See [docs/compatibility.md §5](compatibility.md).
